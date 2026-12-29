@@ -7901,10 +7901,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
-        if (inband.size() == 33) {  // TEMPORARY probe, not for upstream
-          char hex[128] = {};
+        if (inband.size() == 33 || inband.size() == 63 || inband.size() == 132) {  // TEMPORARY probe, not for upstream
+          char hex[512] = {};
           for (size_t k = 0; k < inband.size(); ++k) snprintf(hex + 3 * k, 4, "%02x ", inband[k]);
-          logf("AppleKeyStore ref_key request(33): %s", hex);
+          logf("AppleKeyStore ref_key request(%zu): %s", inband.size(), hex);
         }
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
