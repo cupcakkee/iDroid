@@ -10,7 +10,6 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import java.util.ArrayList;
-import java.util.Locale;
 
 /**
  * An IPA file shared to iDroid (ACTION_SEND, SEND_MULTIPLE) or opened with it (ACTION_VIEW),
@@ -18,6 +17,51 @@ import java.util.Locale;
  * iOS if it is not running) and has it installed (Installer). Nothing of its own shows.
  */
 public final class InstallActivity extends Activity {
+    private static final int PICK_IPA = 0x4950;
+
+    static void pick(Activity source) {
+        // Providers disagree on the MIME type of an IPA. Check the name and contents as for shared files.
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                .setType("*/*");
+        try {
+            source.startActivityForResult(pick, PICK_IPA);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(source, R.string.ipa_no_picker, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    static void picked(Activity source, int request, int result, Intent data) {
+        if (request != PICK_IPA || result != RESULT_OK) return;
+        ArrayList<Uri> selected = new ArrayList<>();
+        if (data != null && data.getClipData() != null) {
+            selected = SharedFiles.clipFiles(data.getClipData(), false);
+        } else if (data != null && data.getData() != null && "content".equals(data.getData().getScheme())) {
+            selected.add(data.getData());
+        }
+        if (selected.isEmpty()) {
+            Toast.makeText(source, R.string.ipa_invalid_selection, Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent open = new Intent(source, InstallActivity.class)
+                .setAction(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, selected)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        ClipData grants = ClipData.newRawUri(null, selected.get(0));
+        for (int i = 1; i < selected.size(); i++) grants.addItem(new ClipData.Item(selected.get(i)));
+        open.setClipData(grants);
+        try {
+            source.startActivity(open);
+        } catch (SecurityException e) {
+            Toast.makeText(source, R.string.ipa_invalid_selection, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -26,16 +70,16 @@ public final class InstallActivity extends Activity {
             Toast.makeText(this, R.string.ipa_no_ios, Toast.LENGTH_LONG).show();
             return;
         }
-        // Apps are the iPhone's: its installer daemon takes them, and a watch has none.
-        if (Device.current(this) != Device.PHONE) {
+        // Apps are installed on iPhone, iPad, and Apple TV through idroid-installd.
+        if (!Device.current(this).supportsIpa()) {
             Toast.makeText(this, R.string.ipa_phone_only, Toast.LENGTH_LONG).show();
             return;
         }
         ClipData clip = null;
-        for (Uri u : files(getIntent())) {
+        for (Uri u : SharedFiles.files(getIntent())) {
             String name = Installer.displayName(this, u);
             // A provider that does not say the name: the contents decide (Installer).
-            if (name != null && !name.toLowerCase(Locale.ROOT).endsWith(".ipa")) {
+            if (name != null && !InstallJobs.packageName(name)) {
                 Toast.makeText(this, getString(R.string.ipa_not_ipa, name), Toast.LENGTH_LONG).show();
                 continue;
             }
@@ -57,18 +101,4 @@ public final class InstallActivity extends Activity {
         }
     }
 
-    private static ArrayList<Uri> files(Intent intent) {
-        ArrayList<Uri> out = new ArrayList<>();
-        String action = intent == null ? null : intent.getAction();
-        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
-            out.add(intent.getData());
-        } else if (Intent.ACTION_SEND.equals(action)) {
-            Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (u != null) out.add(u);
-        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
-            ArrayList<Uri> us = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (us != null) out.addAll(us);
-        }
-        return out;
-    }
 }

@@ -2,9 +2,12 @@
 
 package dev.idroid.panel;
 
+import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.StatFs;
@@ -28,7 +31,8 @@ import java.util.Locale;
  */
 final class Setup {
     private static final String PREFS = "setup";
-    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb",
+            BATTERY_PROMPT_DISMISSED = "battery-prompt-dismissed";
 
     /**
      * Free storage the whole installation needs, measured where the firmware goes: the
@@ -42,17 +46,25 @@ final class Setup {
     static long storageNeededLocal(Context c) {
         return storageNeededWhole(c) - FirmwareDownload.total(c);
     }
-    /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
-    static final long MEMORY_RECOMMENDED = 7L << 30;
+
     /** The processor's features ikernel needs (README): LSE atomics. */
     private static final String[] CPU_REQUIRED = {"atomics"};
     /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg"};
+    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 
     private static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private static File macGuideSeenFile(Context c) {
+        return new File(Kernel.home(c), "mac-guide-seen");
+    }
+
+    /** True on the first launch of a newly installed macOS root until its login instructions are shown. */
+    static boolean needsMacGuide(Context c) {
+        return Device.current(c) == Device.MAC && Kernel.hasFirmware(c) && !macGuideSeenFile(c).exists();
     }
 
     /**
@@ -63,11 +75,17 @@ final class Setup {
     static boolean needed(Context c) {
         if (!Kernel.hasFirmware(c)) return true;
         if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
+        if (needsMacGuide(c)) return true;
         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
     }
 
     static void markDone(Context c) {
         prefs(c).edit().putBoolean(DONE, true).apply();
+        if (Device.current(c) == Device.MAC) {
+            try {
+                macGuideSeenFile(c).createNewFile();
+            } catch (IOException ignored) { }
+        }
     }
 
     /**
@@ -75,7 +93,7 @@ final class Setup {
      * layout. SpringBoard writes IconState.plist once it reaches the Home Screen.
      */
     static boolean firstBoot(Context c) {
-        if (Device.current(c) != Device.PHONE) return false;  // no SpringBoard, and no such wait
+        if (!Device.current(c).ios()) return false;  // no SpringBoard, and no such wait
         return !new File(Kernel.home(c), "root/private/var/mobile/Library/SpringBoard/IconState.plist").exists();
     }
 
@@ -86,7 +104,7 @@ final class Setup {
         final String missingRequired;
         /** The features done without, or null. */
         final String emulated;
-        /** Pointer authentication: its keys need Linux 5.13. null where it cannot be read. */
+        /** Whether key control is needed. Null if the CPU features could not be read. */
         final Boolean pauth;
 
         CpuCheck(String missingRequired, String emulated, Boolean pauth) {
@@ -127,17 +145,16 @@ final class Setup {
     }
 
     /**
-     * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
-     * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
-     * that is the version the fallback below needs. Not tried below 6.1.
+     * Without PAuth, 4.19 has MAP_FIXED_NOREPLACE and ikernel can run without pidfds.
+     * Otherwise the kernel needs PAC key control. When CPU features are unknown, use
+     * the upstream version as the fallback if the probe fails.
      */
-    static int kernelMinor(Boolean pauth) {
-        return Boolean.FALSE.equals(pauth) ? 10 : 13;
+    static String kernelMinVersion(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth) ? "4.19" : "5.13";
     }
 
     static boolean kernelOk(Boolean pauth) {
-        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelRelease(), 4, 19);
         // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
         // selected, so this process's key state does not change.
         try {
@@ -147,15 +164,15 @@ final class Setup {
             // Where the features could not be read, a failed probe is not proof of a PAuth
             // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
             // version fallback there; a known-PAuth CPU with no prctl is a real failure.
-            return pauth == null && kernelVersionOk(kernelMinor(true));
+            return pauth == null && kernelVersionOk(kernelRelease(), 5, 13);
         }
     }
 
-    private static boolean kernelVersionOk(int minor) {
-        String[] v = kernelRelease().split("[.-]");
+    static boolean kernelVersionOk(String release, int minMajor, int minMinor) {
+        String[] v = release.split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && vminor >= minor);
+            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
+            return major > minMajor || (major == minMajor && minor >= minMinor);
         } catch (RuntimeException e) {
             return true;
         }
@@ -202,7 +219,7 @@ final class Setup {
         NONE,
         /** The limit's monitor is off (Developer options, or `settings put`). */
         OFF,
-        /** The user lifted the limit with ADB (device_config, which an app cannot read). */
+        /** Android 12: the user lifted the limit with ADB (device_config, which an app cannot read). */
         ADB,
         ON
     }
@@ -213,7 +230,7 @@ final class Setup {
      * FeatureFlagUtils reads it: the global setting, else the property Developer options'
      * switch ("Disable child process restrictions", Android 14) writes, else on. The limit
      * itself (device_config activity_manager max_phantom_processes, what scripts/demo.sh
-     * raises) cannot be read by an app: the user tells.
+     * raises) cannot be read by an app: on Android 12 the user tells (PhantomGuide.computerOnly).
      */
     static Phantom phantom(Context c) {
         if (Build.VERSION.SDK_INT < 31) return Phantom.NONE;
@@ -225,12 +242,42 @@ final class Setup {
             // not readable by this app
         }
         if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + flag);
-        if ("false".equalsIgnoreCase(v)) return Phantom.OFF;
-        return prefs(c).getBoolean(PHANTOM_ADB, false) ? Phantom.ADB : Phantom.ON;
+        if (!flagOn(v)) return Phantom.OFF;
+        return PhantomGuide.computerOnly(Build.VERSION.SDK_INT) && prefs(c).getBoolean(PHANTOM_ADB, false)
+                ? Phantom.ADB : Phantom.ON;
+    }
+
+    /**
+     * A feature flag as Android's FeatureFlagUtils reads it: set, it is on only if it says
+     * "true" (any case); unset, it is the flag's default, and the phantom monitor's is on.
+     * So "0" - which some ROMs' settings and ADB recipes write - is off, as Android takes it.
+     */
+    private static boolean flagOn(String v) {
+        return v == null || v.isEmpty() || Boolean.parseBoolean(v);
     }
 
     static void phantomLiftedWithAdb(Context c) {
         prefs(c).edit().putBoolean(PHANTOM_ADB, true).apply();
+    }
+
+    /** Clears the unverified ADB confirmation after a suspected phantom-process kill. */
+    static void clearPhantomAdb(Context c) {
+        if (prefs(c).getBoolean(PHANTOM_ADB, false))
+            prefs(c).edit().remove(PHANTOM_ADB).apply();
+    }
+
+    /** Short English summary of the child-process limit state for device.txt and exit logs. */
+    static String phantomSummary(Context c) {
+        return phantomSummary(phantom(c));
+    }
+
+    static String phantomSummary(Phantom p) {
+        switch (p) {
+            case NONE: return "not needed";
+            case OFF: return "lifted (monitor off)";
+            case ADB: return "ADB confirmed (monitor on)";
+            default: return "monitor on";
+        }
     }
 
     /** What the user runs on a computer to lift the limit (scripts/demo.sh does the same). */
@@ -246,6 +293,39 @@ final class Setup {
 
     static boolean batteryUnrestricted(Context c) {
         return c.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(c.getPackageName());
+    }
+
+    /** Opens Android's battery-optimization exemption dialog, falling back to its settings list. */
+    static void requestBatteryUnrestricted(Activity a) {
+        try {
+            a.startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + a.getPackageName())));
+            return;
+        } catch (RuntimeException ignored) { }
+        try {
+            a.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            return;
+        } catch (RuntimeException ignored) { }
+        try {
+            a.startActivity(new Intent(Settings.ACTION_SETTINGS));
+        } catch (RuntimeException ignored) { }
+    }
+
+    static boolean shouldPromptBatteryOnLaunch(Context c) {
+        SharedPreferences p = prefs(c);
+        boolean unrestricted = batteryUnrestricted(c);
+        boolean dismissed = p.getBoolean(BATTERY_PROMPT_DISMISSED, false);
+        boolean setupByScript = new File(Kernel.home(c), "setup-by-script").exists();
+        BatteryPrompt.LaunchDecision decision = BatteryPrompt.onLaunch(
+                unrestricted, dismissed, setupByScript, WatchActivity.companion);
+        if (decision.clearDismissed) {
+            p.edit().remove(BATTERY_PROMPT_DISMISSED).apply();
+        }
+        return decision.showPrompt;
+    }
+
+    static void dismissBatteryPrompt(Context c) {
+        prefs(c).edit().putBoolean(BATTERY_PROMPT_DISMISSED, true).apply();
     }
 
     private static String property(String name) {
