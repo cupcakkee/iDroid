@@ -7901,6 +7901,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
+        if (inband.size() == 33) {  // TEMPORARY probe, not for upstream
+          char hex[128] = {};
+          for (size_t k = 0; k < inband.size(); ++k) snprintf(hex + 3 * k, 4, "%02x ", inband[k]);
+          logf("AppleKeyStore ref_key request(33): %s", hex);
+        }
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
